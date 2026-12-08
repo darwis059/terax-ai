@@ -1,0 +1,70 @@
+name: Build Windows x64 portable
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    env:
+      TERAX_CLI_TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.TERAX_CLI_TARGET }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+          key: windows-portable-x64
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Terax without an installer
+        shell: pwsh
+        run: |
+          # Don't let the portable build offer the upstream installer as an update.
+          $configPath = Join-Path $env:RUNNER_TEMP 'tauri-portable.json'
+          '{"plugins":{"updater":{"endpoints":[]}}}' | Set-Content -LiteralPath $configPath
+          pnpm tauri build --target $env:TERAX_CLI_TARGET --no-bundle --config $configPath
+
+      - name: Package and smoke-test the portable build
+        shell: pwsh
+        run: |
+          $buildDir = "src-tauri/target/$env:TERAX_CLI_TARGET/release"
+          $stage = Join-Path $env:RUNNER_TEMP 'terax-windows-x64-portable'
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          Copy-Item "$buildDir/terax.exe", "$buildDir/terax-cli.exe", LICENSE -Destination $stage
+
+          $config = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          foreach ($resource in $config.bundle.resources.PSObject.Properties) {
+            $destination = Join-Path $stage $resource.Value
+            New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
+            Copy-Item -LiteralPath (Join-Path 'src-tauri' $resource.Name) -Destination $destination
+          }
+
+          & (Join-Path $stage 'terax-cli.exe') --help
+          if ($LASTEXITCODE -ne 0) { throw "Packaged terax-cli.exe failed: $LASTEXITCODE" }
+          Compress-Archive -Path "$stage/*" -DestinationPath "$stage.zip"
+
+      - name: Upload portable ZIP
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ runner.temp }}/terax-windows-x64-portable.zip
+          archive: false
+          if-no-files-found: error
